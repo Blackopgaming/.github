@@ -1,0 +1,6 @@
+{
+  "name": "Release type label",
+  "description": "Every PR carries exactly one label: standard or experimental.",
+  "iconName": "octicon tag",
+  "categories": []
+}

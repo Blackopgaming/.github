@@ -1,0 +1,54 @@
+# Shared release-type gate for repos breezy-review does not review (breezy-review checks the
+# repos it reviews itself, check `release-type` from the breezy-review app).
+#
+# Agreed 2026-12-02 by Peter and QA (James Quinn): every PR carries exactly one label,
+#   standard      a normal release; it will be promoted to prod.
+#   experimental  tested on staging; it may be reverted before regression.
+#
+# The job fails without exactly one of them, with the same neutral message for every PR. It is a
+# process precondition on the change, not an assessment of anyone (Breezy KB rule
+# 01M8V3MFETTHYAHBRKPNDEWSNP). Adopt it with .github/workflows/release-type.yml in the repo
+# (template: workflow-templates/release-type.yml in this repo), which runs it on every label
+# change. It holds a merge only where branch protection or a ruleset requires the check
+# "release-type / exactly one release label".
+name: release-type-label
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  check:
+    name: exactly one release label
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: standard or experimental
+        env:
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != "pull_request" ] && [ "$EVENT" != "pull_request_target" ]; then
+            echo "::error title=Release type::Run this on pull_request events (it reads the PR's labels)."
+            exit 1
+          fi
+          # GitHub keeps label names unique regardless of case.
+          found=$(printf '%s' "$LABELS" | jq -r '[.[] | ascii_downcase | select(. == "standard" or . == "experimental")] | unique | join(",")')
+          meaning="standard: a normal release, it will be promoted to prod. experimental: tested on staging, it may be reverted before regression."
+          case "$found" in
+            standard|experimental)
+              echo "Release type: $found"
+              echo "### Release type: \`$found\`" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            "")
+              echo "::error title=Release type missing::Add the label standard or experimental to this PR. $meaning"
+              printf '### Release type missing\n\nAdd the label `standard` or `experimental` to this PR (Labels on the PR page, or `gh pr edit <number> --add-label standard`). %s The check runs again when a label is added.\n' "$meaning" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+              ;;
+            *)
+              echo "::error title=Release type::This PR carries both standard and experimental. Remove one, so only one is left. $meaning"
+              printf '### Release type: both labels\n\nThis PR carries both `standard` and `experimental`. Remove one, so only one is left. %s\n' "$meaning" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+              ;;
+          esac
