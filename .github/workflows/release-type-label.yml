@@ -11,6 +11,19 @@
 # (template: workflow-templates/release-type.yml in this repo), which runs it on every label
 # change. It holds a merge only where branch protection or a ruleset requires the check
 # "release-type / exactly one release label".
+#
+# Fixed 2026-12-08 (breezy-admin #54): `gh pr create --label standard` opens the PR first and
+# attaches the label a moment later (two separate API calls), so the `opened` run's event
+# payload can still show zero labels even though one is about to land, and that run failed even
+# though a later `labeled` run (which saw the label) passed. Fix: the job runs at most once per
+# PR (concurrency group keyed on PR number, cancel-in-progress), and on opened/reopened/
+# synchronize with no decisive label in the payload it sleeps for the label's usual arrival
+# window instead of failing immediately. If the label lands and triggers a `labeled` run while
+# this one sleeps, that run shares the same concurrency group and cancels this one (CANCELLED,
+# not FAILED) the moment it starts. Only if nothing cancels it within the window does it wake up
+# and fail for real — there is no API re-read, so this stays within the existing `permissions: {}`
+# (a reusable workflow's effective token permissions are capped by what the caller grants, and
+# every caller of this workflow grants none).
 name: release-type-label
 
 on:
@@ -22,12 +35,16 @@ jobs:
   check:
     name: exactly one release label
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 3
+    concurrency:
+      group: release-type-label-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     steps:
       - name: standard or experimental
         env:
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
         run: |
           if [ "$EVENT" != "pull_request" ] && [ "$EVENT" != "pull_request_target" ]; then
             echo "::error title=Release type::Run this on pull_request events (it reads the PR's labels)."
@@ -35,6 +52,16 @@ jobs:
           fi
           # GitHub keeps label names unique regardless of case.
           found=$(printf '%s' "$LABELS" | jq -r '[.[] | ascii_downcase | select(. == "standard" or . == "experimental")] | unique | join(",")')
+
+          # `gh pr create --label ...` opens the PR, THEN attaches the label a moment later as a
+          # separate call, so an opened/reopened/synchronize run can see zero labels even though
+          # one is about to land. Give it a window: if the label arrives, the labeled run it
+          # triggers shares this PR's concurrency group and cancels this run outright. If nothing
+          # cancels us, there really is no label — fall through and fail for real.
+          if [ -z "$found" ] && { [ "$ACTION" = "opened" ] || [ "$ACTION" = "reopened" ] || [ "$ACTION" = "synchronize" ]; }; then
+            sleep 30
+          fi
+
           meaning="standard: a normal release, it will be promoted to prod. experimental: tested on staging, it may be reverted before regression."
           case "$found" in
             standard|experimental)
